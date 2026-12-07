@@ -83,16 +83,73 @@ def ensure_dirs():
     os.makedirs(APP_DIR, exist_ok=True)
 
 
+_LOG_LOCK = threading.Lock()
+_LOG_STREAM = None       # 给 faulthandler / sys.stderr 用的常开句柄
+
+
+def _install_crash_hooks():
+    """把 Python 异常、线程异常、native 崩溃都落进日志。
+
+    打包成 --windowed 的 exe 里 sys.stderr 是 None，Tk 回调一旦抛异常，
+    Tkinter 想打印到 stderr 会再次抛 AttributeError，异常在 C 回调里没人接，
+    进程就直接消失（无 traceback、无 WER）。这里先把 stderr 接到日志文件。
+    """
+    global _LOG_STREAM
+    import traceback
+    ensure_dirs()
+    try:
+        _LOG_STREAM = open(LOG_FILE, "a", encoding="utf-8", errors="ignore", buffering=1)
+    except Exception:
+        _LOG_STREAM = None
+    if _LOG_STREAM is not None:
+        if sys.stderr is None or getattr(sys, "frozen", False):
+            sys.stderr = _LOG_STREAM
+        if sys.stdout is None or getattr(sys, "frozen", False):
+            sys.stdout = _LOG_STREAM
+    try:
+        import faulthandler
+        if _LOG_STREAM is not None:
+            faulthandler.enable(file=_LOG_STREAM, all_threads=True)
+    except Exception:
+        pass
+
+    def _hook(exc_type, exc, tb):
+        try:
+            log("uncaught: %s" % "".join(traceback.format_exception(exc_type, exc, tb)).strip())
+        except Exception:
+            pass
+    sys.excepthook = _hook
+
+
+def _log_run_marker():
+    """上次是不是没走 shutdown 就没了（崩溃/被杀），下次启动能看出来。"""
+    try:
+        if not os.path.exists(LOG_FILE):
+            return
+        with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            tail = f.readlines()[-200:]
+        last = ""
+        for line in reversed(tail):
+            if "  shutdown" in line or "  start" in line or "  previous run" in line:
+                last = line.strip()
+                break
+        if last and "  start" in last:
+            log("previous run ended WITHOUT shutdown (crash or killed)")
+    except Exception:
+        pass
+
+
 def log(msg):
     try:
         ensure_dirs()
-        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 256 * 1024:
-            with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()[-2000:]
-            with open(LOG_FILE, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        with _LOG_LOCK:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 256 * 1024:
+                with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()[-2000:]
+                with open(LOG_FILE, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception:
         pass
 
@@ -117,6 +174,19 @@ GMEM_MOVEABLE = 0x0002
 user32.GetClipboardData.restype = wintypes.HANDLE
 user32.SetClipboardData.restype = wintypes.HANDLE
 kernel32.GlobalAlloc.restype = wintypes.HANDLE
+
+# 低层钩子回调里"不拦截"必须调 CallNextHookEx 放行；直接 return 0 等于把
+# 这次按键/点击吞掉，会连带吃掉 AHK 和其它程序的热键与点击。
+try:
+    user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                      wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_void_p
+    # 句柄是 64 位指针：不设 restype 会被当成 int 截断，UnhookWindowsHookEx 就卸不掉
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+except Exception:
+    pass
 kernel32.GlobalLock.restype = ctypes.c_void_p
 user32.GetClipboardData.argtypes = [wintypes.UINT]
 user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
@@ -1020,21 +1090,28 @@ class HotkeyThread(threading.Thread):
         self.ready = threading.Event()
 
     def run(self):
-        self.tid = kernel32.GetCurrentThreadId()
-        ok_show = user32.RegisterHotKey(None, 1, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 0x56)  # V
-        ok_add = user32.RegisterHotKey(None, 2, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 0x43)   # C
-        log("hotkey register: show=%s add=%s" % (bool(ok_show), bool(ok_add)))
-        if not (ok_show and ok_add):
-            self.q.put(("hotkey_error", None))
-        self.ready.set()
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            if msg.message == WM_HOTKEY:
-                hwnd = foreground_hwnd()
-                if msg.wParam == 1:
-                    self.q.put(("show", hwnd))
-                elif msg.wParam == 2:
-                    self.q.put(("add_clip", hwnd))
+        try:
+            self.tid = kernel32.GetCurrentThreadId()
+            ok_show = user32.RegisterHotKey(None, 1, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 0x56)  # V
+            ok_add = user32.RegisterHotKey(None, 2, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 0x43)   # C
+            log("hotkey register: show=%s add=%s" % (bool(ok_show), bool(ok_add)))
+            if not (ok_show and ok_add):
+                self.q.put(("hotkey_error", None))
+            self.ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+                if msg.message == WM_HOTKEY:
+                    hwnd = foreground_hwnd()
+                    if msg.wParam == 1:
+                        self.q.put(("show", hwnd))
+                    elif msg.wParam == 2:
+                        self.q.put(("add_clip", hwnd))
+        except Exception as e:
+            log("hotkey thread died: %r" % (e,))
+            import traceback
+            log(traceback.format_exc())
+        finally:
+            self.ready.set()
         try:
             user32.UnregisterHotKey(None, 1)
             user32.UnregisterHotKey(None, 2)
@@ -1109,15 +1186,23 @@ def key_is_text(vk):
 
 
 def alt_or_win_down():
+    # Ctrl 也放行：面板筛选不用 Ctrl 组合键，拦截会吃掉 AHK/系统快捷键
     return bool(
         (user32.GetAsyncKeyState(0x12) & 0x8000) or   # Alt
+        (user32.GetAsyncKeyState(0x11) & 0x8000) or   # Ctrl
         (user32.GetAsyncKeyState(0x5B) & 0x8000) or   # LWin
         (user32.GetAsyncKeyState(0x5C) & 0x8000)      # RWin
     )
 
 
 class KeyboardHook(threading.Thread):
-    """面板可见时接管键盘，但绝不激活窗口，目标窗口焦点保持不变。"""
+    """面板可见时接管键盘，但绝不激活窗口，目标窗口焦点保持不变。
+
+    钩子懒安装：只在面板展开期间挂到系统钩子链上，收起立即卸载。
+    常驻钩子会排在 AHK 等后装钩子前面，任何异常都会波及它们的热键。"""
+
+    WM_INSTALL = 0x8001
+    WM_UNINSTALL = 0x8002
 
     def __init__(self, app):
         super(KeyboardHook, self).__init__(daemon=True)
@@ -1127,28 +1212,51 @@ class KeyboardHook(threading.Thread):
         self.proc = None
 
     def run(self):
+        try:
+            self._run()
+        except Exception as e:
+            log("keyboard hook thread died: %r" % (e,))
+            import traceback
+            log(traceback.format_exc())
+
+    def _run(self):
         self.tid = kernel32.GetCurrentThreadId()
         proc_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
         self.proc = proc_type(self._callback)
-        self.hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self.proc, None, 0)
-        log("keyboard hook=%s" % bool(self.hook))
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            pass
+            if msg.message == self.WM_INSTALL:
+                if not self.hook:
+                    self.hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self.proc, None, 0)
+                    log("keyboard hook installed=%s" % bool(self.hook))
+            elif msg.message == self.WM_UNINSTALL:
+                if self.hook:
+                    ok = user32.UnhookWindowsHookEx(self.hook)
+                    self.hook = None
+                    log("keyboard hook uninstalled ok=%s" % bool(ok))
         try:
             if self.hook:
                 user32.UnhookWindowsHookEx(self.hook)
+                self.hook = None
         except Exception:
             pass
+
+    def install(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, self.WM_INSTALL, 0, 0)
+
+    def uninstall(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, self.WM_UNINSTALL, 0, 0)
 
     def _callback(self, n_code, w_param, l_param):
         try:
             if n_code == 0 and self.app.panel_visible and not getattr(self.app, "_search_open", False) and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if kb.flags & LLKHF_INJECTED:
-                    return 0
+                    return self._next(n_code, w_param, l_param)
                 if alt_or_win_down():
-                    return 0
+                    return self._next(n_code, w_param, l_param)
                 vk = int(kb.vkCode)
                 if key_is_text(vk):
                     shift = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
@@ -1156,7 +1264,13 @@ class KeyboardHook(threading.Thread):
                     return 1
         except Exception as e:
             log("keyboard hook error: %r" % (e,))
-        return 0
+        return self._next(n_code, w_param, l_param)
+
+    def _next(self, n_code, w_param, l_param):
+        try:
+            return user32.CallNextHookEx(None, n_code, w_param, l_param) or 0
+        except Exception:
+            return 0
 
     def stop(self):
         if self.tid:
@@ -1171,6 +1285,7 @@ class KeyboardHook(threading.Thread):
 WH_MOUSE_LL = 14
 WM_LBUTTONDOWN = 0x0201
 WM_MOUSEWHEEL = 0x020A
+WM_MOUSEMOVE = 0x0200
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -1184,7 +1299,11 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
 
 
 class OutsideClickWatch(threading.Thread):
-    """面板可见时，点击面板（含搜索窗）以外的位置就收起面板，不拦截点击本身。"""
+    """面板可见时，点击面板（含搜索窗）以外的位置就收起面板，不拦截点击本身。
+    钩子同样懒安装，收起即卸载，避免常驻钩子链影响 AHK。"""
+
+    WM_INSTALL = 0x8001
+    WM_UNINSTALL = 0x8002
 
     def __init__(self, app):
         super(OutsideClickWatch, self).__init__(daemon=True)
@@ -1194,19 +1313,42 @@ class OutsideClickWatch(threading.Thread):
         self.proc = None
 
     def run(self):
+        try:
+            self._run()
+        except Exception as e:
+            log("mouse hook thread died: %r" % (e,))
+            import traceback
+            log(traceback.format_exc())
+
+    def _run(self):
         self.tid = kernel32.GetCurrentThreadId()
         proc_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
         self.proc = proc_type(self._callback)
-        self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self.proc, None, 0)
-        log("mouse hook=%s" % bool(self.hook))
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            pass
+            if msg.message == self.WM_INSTALL:
+                if not self.hook:
+                    self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self.proc, None, 0)
+                    log("mouse hook installed=%s" % bool(self.hook))
+            elif msg.message == self.WM_UNINSTALL:
+                if self.hook:
+                    ok = user32.UnhookWindowsHookEx(self.hook)
+                    self.hook = None
+                    log("mouse hook uninstalled ok=%s" % bool(ok))
         try:
             if self.hook:
                 user32.UnhookWindowsHookEx(self.hook)
+                self.hook = None
         except Exception:
             pass
+
+    def install(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, self.WM_INSTALL, 0, 0)
+
+    def uninstall(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, self.WM_UNINSTALL, 0, 0)
 
     def _inside(self, x, y):
         for rx, ry, rw, rh in self.app.hit_rects:
@@ -1223,14 +1365,25 @@ class OutsideClickWatch(threading.Thread):
                     delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
                     self.app.q.put(("wheel", delta))
                     return 1
+                if w_param == WM_MOUSEMOVE and self._inside(x, y):
+                    self.app.q.put(("activity", None))
+                    return self._next(n_code, w_param, l_param)
                 if w_param == WM_LBUTTONDOWN and self.app.hit_rects:
                     if self._inside(x, y):
-                        return 0
+                        self.app.q.put(("activity", None))
+                        return self._next(n_code, w_param, l_param)
                     log("outside click at %d,%d -> hide" % (x, y))
                     self.app.q.put(("hide", None))
+                    return 0
         except Exception as e:
             log("mouse hook error: %r" % (e,))
-        return 0
+        return self._next(n_code, w_param, l_param)
+
+    def _next(self, n_code, w_param, l_param):
+        try:
+            return user32.CallNextHookEx(None, n_code, w_param, l_param) or 0
+        except Exception:
+            return 0
 
     def stop(self):
         if self.tid:
@@ -1259,6 +1412,14 @@ def make_tray_image():
 # ---------------------------------------------------------------- 主程序
 
 class App(object):
+    def _report_callback_error(self, exc, val, tb):
+        """Tk 回调里的异常不能只靠 stderr（打包后 stderr 是 None 会二次崩）。"""
+        try:
+            import traceback
+            log("tk callback error: %s" % "".join(traceback.format_exception(exc, val, tb)).strip())
+        except Exception:
+            pass
+
     def __init__(self, store=None):
         import tkinter as tk
         from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -1271,6 +1432,7 @@ class App(object):
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
+        self.root.report_callback_exception = self._report_callback_error
         self.q = queue.Queue()
         self.panel = None
         self.settings_win = None
@@ -1441,7 +1603,7 @@ class App(object):
         # 卡片列表（无表头，路径自动折行）
         list_wrap = tk.Frame(body, bg=C_BG)
         list_wrap.pack(fill="both", expand=True, padx=10, pady=(0, 2))
-        self.list_canvas = tk.Canvas(list_wrap, bg=C_BG, highlightthickness=0, bd=0, yscrollincrement=40)
+        self.list_canvas = tk.Canvas(list_wrap, bg=C_BG, highlightthickness=0, bd=0)
         self.list_canvas.pack(side="left", fill="both", expand=True)
         # 自绘暗色滚动条（细胶囊滑块，无箭头）
         self.sb = tk.Canvas(list_wrap, width=16, bg=C_BG, highlightthickness=0, bd=0)
@@ -1571,7 +1733,18 @@ class App(object):
                 pass
         log("panel hwnds=%s fg_after_show=%s" % (hwnds, foreground_hwnd()))
         self.panel_visible = True
+        # 面板是 withdraw 复用，Tk 会保留上次的 yview 比例；而 refresh_list 是在
+        # 隐藏状态下跑的，布局没完成，_scroll_to_selected 不一定能把视口拉回顶部。
+        # deiconify 后补两次回顶，避免呼出时首项被裁掉一截。
+        self.panel.after_idle(self._reset_scroll_top)
+        self.panel.after(30, self._reset_scroll_top)
         self.hit_rects = [(x, y, w, h)]
+        self._panel_hwnds = hwnds
+        self._panel_activity = time.time()
+        if getattr(self, "keyboard", None):
+            self.keyboard.install()
+        if getattr(self, "mousewatch", None):
+            self.mousewatch.install()
         log("panel shown target=%s" % self.target_hwnd)
 
     def _update_hit_rects(self, extra=None):
@@ -1590,9 +1763,35 @@ class App(object):
     def hide_panel(self):
         self.panel_visible = False
         self.hit_rects = []
+        if getattr(self, "keyboard", None):
+            self.keyboard.uninstall()
+        if getattr(self, "mousewatch", None):
+            self.mousewatch.uninstall()
         self.close_search_box()
         if self.panel and self.panel.winfo_exists():
             self.panel.withdraw()
+
+    def _watch_panel(self):
+        """面板展开时的看门狗：
+        1) 前台窗口切走（Alt+Tab 等）立即收起——面板只服务于呼出时的那个窗口；
+        2) 10 秒无键鼠操作自动收起，避免忘记关面板时一直拦截按键、
+           让 AHK 等钩子程序的热键看似失效。"""
+        try:
+            if self.panel_visible and not getattr(self, "_search_open", False):
+                sw = getattr(self, "settings_win", None)
+                settings_open = bool(sw and sw.winfo_exists() and sw.winfo_viewable())
+                if not settings_open:
+                    fg = foreground_hwnd()
+                    own = set(getattr(self, "_panel_hwnds", []))
+                    if fg and fg != self.target_hwnd and fg not in own:
+                        log("foreground changed -> hide")
+                        self.hide_panel()
+                    elif time.time() - getattr(self, "_panel_activity", 0) > 10:
+                        log("panel idle 10s -> hide")
+                        self.hide_panel()
+        except Exception as e:
+            log("watch panel failed: %r" % (e,))
+        self.root.after(400, self._watch_panel)
 
     # ---------- 搜索输入窗（唯一会短暂取得焦点的地方，用于输入法打中文）
     def _search_win_geom(self):
@@ -1818,11 +2017,12 @@ class App(object):
         else:
             self.count_label.configure(text="共 %d 条" % len(self.filtered))
         try:
-            self.panel.after_idle(self._draw_scrollbar)
+            self.panel.after_idle(self._reset_scroll_top)
         except Exception:
             pass
 
     def handle_hook_key(self, vk, shift):
+        self._panel_activity = time.time()
         if vk == VK_F2:
             self.open_search_box()
             return
@@ -1899,10 +2099,13 @@ class App(object):
         h = max(1, self.sb.winfo_height())
         aw = self._SB_ARROW
         area = max(1, h - 2 * aw)
-        thumb_h = max(24, int((self._sb_last - self._sb_first) * area))
-        y = aw + int(self._sb_first * area)
-        if y + thumb_h > h - aw:
-            y = h - aw - thumb_h
+        span = max(1e-6, min(1.0, self._sb_last - self._sb_first))
+        thumb_h = min(area, max(24, int(span * area)))
+        # 滑块行程 = 轨道高 - 滑块高；最小滑块高度(24px)被撑大后
+        # 必须按行程换算，否则拖到底也到不了列表底部
+        travel = max(1, area - thumb_h)
+        pos = (self._sb_first / (1.0 - span)) if span < 0.995 else 0.0
+        y = aw + int(round(min(1.0, max(0.0, pos)) * travel))
         return y, thumb_h
 
     def _sb_press(self, e):
@@ -1935,9 +2138,43 @@ class App(object):
         h = max(1, self.sb.winfo_height())
         aw = self._SB_ARROW
         area = max(1, h - 2 * aw)
-        span = max(1e-6, self._sb_last - self._sb_first)
-        frac = max(0.0, min(1.0 - span, float(thumb_top - aw) / area))
+        span = max(1e-6, min(1.0, self._sb_last - self._sb_first))
+        thumb_h = min(area, max(24, int(span * area)))
+        travel = max(1, area - thumb_h)
+        pos = min(1.0, max(0.0, float(thumb_top - aw) / travel))
+        self._moveto_precise(pos * (1.0 - span))
+
+    def _moveto_precise(self, frac):
+        """精确滚动。画布不设 yscrollincrement：增量非 0 时 moveto 目标会被
+        取整到增量倍数（恢复增量时还会把当前视图吸附回去），拖拽换算出的
+        底部比例取整后永远差几个像素——这就是拖不到底的根因。
+        滚轮步进改为显式像素（见 _on_wheel / poll wheel）。"""
         self.list_canvas.yview_moveto(frac)
+
+    def _wheel_pixels(self, notches):
+        c = self.list_canvas
+        region = c.bbox("all") or (0, 0, 0, 0)
+        total = max(1, region[3] - region[1])
+        maxY = max(0, total - c.winfo_height())
+        ny = max(0, min(maxY, c.canvasy(0) + notches * 80))
+        c.yview_moveto(float(ny) / total)
+
+    def _reset_scroll_top(self):
+        """列表重建后强制把视口拉回顶部。
+
+        面板 withdraw 后是复用的，Tk 会保留上一次的滚动比例；refresh_list 在
+        隐藏状态下销毁重建卡片，此时 update_idletasks 拿到的布局不可靠，
+        偶尔残留几十像素偏移，表现为呼出时第一条被裁掉半截。
+        """
+        try:
+            if not (self.panel and self.panel.winfo_exists()):
+                return
+            self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all"))
+            self.list_canvas.yview_moveto(0.0)
+            self._sb_first, self._sb_last = 0.0, 1.0
+            self._draw_scrollbar()
+        except Exception as e:
+            log("reset scroll top failed: %r" % (e,))
 
     def _on_canvas_resize(self, e):
         try:
@@ -1947,7 +2184,7 @@ class App(object):
 
     def _on_wheel(self, e):
         try:
-            self.list_canvas.yview_scroll(int(-e.delta / 120) * 2, "units")
+            self._wheel_pixels(int(-e.delta / 120))
         except Exception:
             pass
 
@@ -1985,9 +2222,9 @@ class App(object):
             y = card.winfo_y()
             h = card.winfo_height()
             if y < top:
-                self.list_canvas.yview_moveto(float(y) / total)
+                self._moveto_precise(float(y) / total)
             elif y + h > top + view_h:
-                self.list_canvas.yview_moveto(float(y + h - view_h) / total)
+                self._moveto_precise(float(y + h - view_h) / total)
         except Exception:
             pass
 
@@ -2659,16 +2896,17 @@ class App(object):
                 elif kind == "hide":
                     self.hide_panel()
                 elif kind == "wheel":
+                    self._panel_activity = time.time()
                     try:
                         if self.panel and self.panel.winfo_viewable():
-                            steps = int(-payload / 120.0) * 2
-                            if steps:
-                                self.list_canvas.yview_scroll(steps, "units")
+                            self._wheel_pixels(int(-payload / 120.0))
                     except Exception as e:
                         log("wheel scroll failed: %r" % (e,))
                 elif kind == "key":
                     vk, shift = payload
                     self.handle_hook_key(vk, shift)
+                elif kind == "activity":
+                    self._panel_activity = time.time()
                 elif kind == "hotkey_error":
                     self.notify("热键注册失败，可能被其他程序占用")
                 elif kind == "quit":
@@ -2676,7 +2914,22 @@ class App(object):
                     return
         except queue.Empty:
             pass
-        self.root.after(80, self.poll)
+        except Exception as e:
+            # 队列里某条消息处理炸了不能让 poll 链断掉，否则面板从此不响应热键
+            log("poll failed: %r" % (e,))
+            import traceback
+            log(traceback.format_exc())
+        try:
+            now = time.time()
+            if now - getattr(self, "_last_beat", 0) > 60:
+                self._last_beat = now
+                log("alive panel=%s cache=%d" % (bool(self.panel_visible), len(getattr(self, "filtered", []) or [])))
+        except Exception:
+            pass
+        try:
+            self.root.after(80, self.poll)
+        except Exception:
+            pass
 
     def shutdown(self):
         log("shutdown")
@@ -2719,11 +2972,13 @@ class App(object):
         self._clip_seq = user32.GetClipboardSequenceNumber()
         self.root.after(80, self.poll)
         self.root.after(700, self.watch_clipboard)
+        self.root.after(400, self._watch_panel)
         self.root.mainloop()
 
 
 def main():
     ensure_dirs()
+    _install_crash_hooks()
     if "--selftest" in sys.argv:
         print("data dir:", APP_DIR)
         s = Store()
@@ -2744,6 +2999,8 @@ def main():
         return 0
 
     set_dpi_aware()
+    _log_run_marker()
+    log("start pid=%d frozen=%s" % (os.getpid(), bool(getattr(sys, "frozen", False))))
     try:
         app = App()
         app.run()
@@ -2757,6 +3014,7 @@ def main():
         except Exception:
             pass
         return 1
+    log("main returned")
     return 0
 
 
