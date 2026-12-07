@@ -59,6 +59,7 @@ DEFAULTS = {
     "sort_by_letter": True,       # 自动排序；关闭后回到手动排序
     "group_style": "letter",      # letter=盘符/字母标题(默认)  color=彩色分割条
     "active_tab": "path",         # 上次停留的分类页
+    "last_view": {},              # 各分类页上次的滚动位置 {"path": {"anchor": ..., "selected": ...}}
     "autostart": False,
 }
 
@@ -1737,7 +1738,7 @@ class App(object):
         # 隐藏状态下跑的，布局没完成，_scroll_to_selected 不一定能把视口拉回顶部。
         # deiconify 后补两次回顶，避免呼出时首项被裁掉一截。
         self.panel.after_idle(self._reset_scroll_top)
-        self.panel.after(30, self._reset_scroll_top)
+        self.panel.after(30, self._restore_view)
         self.hit_rects = [(x, y, w, h)]
         self._panel_hwnds = hwnds
         self._panel_activity = time.time()
@@ -1761,6 +1762,7 @@ class App(object):
         self.hit_rects = rects
 
     def hide_panel(self):
+        self._save_view()
         self.panel_visible = False
         self.hit_rects = []
         if getattr(self, "keyboard", None):
@@ -1898,6 +1900,7 @@ class App(object):
     def set_tab(self, key):
         if key not in TYPE_ORDER or key == self.active_tab:
             return
+        self._save_view(self.active_tab, persist=False)
         self.active_tab = key
         self.store.data["active_tab"] = key
         self.store.save()
@@ -2159,6 +2162,102 @@ class App(object):
         ny = max(0, min(maxY, c.canvasy(0) + notches * 80))
         c.yview_moveto(float(ny) / total)
 
+    def _save_view(self, tab=None, persist=True):
+        """记录当前视口顶部条目与选中项，供下次呼出恢复。
+
+        用条目 value 当锚点而不是滚动比例：列表增删后比例会漂，
+        锚点只要还在就能精确回到同一条。
+        """
+        tab = tab or self.active_tab
+        try:
+            if not (self.panel and self.panel.winfo_exists()):
+                return
+            if self.search_text.strip():
+                return
+            cards = getattr(self, "cards", None) or []
+            filtered = getattr(self, "filtered", None) or []
+            if not cards or not filtered:
+                return
+            top = self.list_canvas.canvasy(0)
+            anchor_pos = None
+            for i, (card, _bar, _show) in enumerate(cards):
+                try:
+                    if card.winfo_y() + card.winfo_height() > top + 1:
+                        anchor_pos = i
+                        break
+                except Exception:
+                    continue
+            if anchor_pos is None:
+                return
+            items = self.store.items()
+            idx = filtered[anchor_pos]
+            if not (0 <= idx < len(items)):
+                return
+            sel_val = None
+            if 0 <= self.selected_index < len(filtered):
+                si = filtered[self.selected_index]
+                if 0 <= si < len(items):
+                    sel_val = items[si]["value"]
+            lv = self.store.data.get("last_view")
+            if not isinstance(lv, dict):
+                lv = {}
+            lv[tab] = {"anchor": items[idx]["value"], "selected": sel_val}
+            self.store.data["last_view"] = lv
+            if persist:
+                self.store.save()
+        except Exception as e:
+            log("save view failed: %r" % (e,))
+
+    def _restore_view(self):
+        """呼出时滚回上次停留的位置；锚点不存在（条目被删）就回顶。"""
+        try:
+            if not (self.panel and self.panel.winfo_exists()):
+                return
+            if self.search_text.strip():
+                self._reset_scroll_top()
+                return
+            lv = self.store.data.get("last_view")
+            if not isinstance(lv, dict):
+                lv = {}
+            saved = lv.get(self.active_tab)
+            if not isinstance(saved, dict) or not saved.get("anchor"):
+                self._reset_scroll_top()
+                return
+            items = self.store.items()
+            filtered = getattr(self, "filtered", None) or []
+            cards = getattr(self, "cards", None) or []
+            anchor = saved.get("anchor")
+            pos = None
+            for i, idx in enumerate(filtered):
+                if 0 <= idx < len(items) and items[idx]["value"] == anchor:
+                    pos = i
+                    break
+            if pos is None or pos >= len(cards):
+                self._reset_scroll_top()
+                return
+            sel_pos = pos
+            sel_val = saved.get("selected")
+            if sel_val:
+                for i, idx in enumerate(filtered):
+                    if 0 <= idx < len(items) and items[idx]["value"] == sel_val:
+                        sel_pos = i
+                        break
+            self.selected_index = sel_pos
+            self._apply_selection(scroll=False)
+            self.panel.update_idletasks()
+            region = self.list_canvas.bbox("all") or (0, 0, 0, self.list_frame.winfo_height())
+            total = max(1, region[3] - region[1])
+            y = cards[pos][0].winfo_y() - region[1]
+            self.list_canvas.configure(scrollregion=region)
+            try:
+                self.list_canvas.yview_moveto(float(y) / total)
+            except Exception:
+                self.list_canvas.yview_moveto(0.0)
+            self._draw_scrollbar()
+            log("restore view tab=%s pos=%d sel=%d" % (self.active_tab, pos, sel_pos))
+        except Exception as e:
+            log("restore view failed: %r" % (e,))
+
     def _reset_scroll_top(self):
         """列表重建后强制把视口拉回顶部。
 
@@ -2193,7 +2292,7 @@ class App(object):
             self.selected_index = pos
             self._apply_selection()
 
-    def _apply_selection(self):
+    def _apply_selection(self, scroll=True):
         for i, (card, bar, label) in enumerate(self.cards):
             style = self.card_styles[i] if i < len(self.card_styles) else (C_BG2, C_SEL, C_BG2)
             bg, sel_bg, bar_bg = style
@@ -2208,7 +2307,8 @@ class App(object):
                     w.configure(bg=bg)
                 except Exception:
                     pass
-        self._scroll_to_selected()
+        if scroll:
+            self._scroll_to_selected()
 
     def _scroll_to_selected(self):
         if self.selected_index < 0 or not self.cards:
@@ -2932,6 +3032,7 @@ class App(object):
             pass
 
     def shutdown(self):
+        self._save_view()
         log("shutdown")
         try:
             if self.keyboard:
